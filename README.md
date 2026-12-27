@@ -37,7 +37,7 @@ python3 repo_health.py . --json     # machine-readable report
 
 ```
 $ python3 repo_health.py .
-repo-health 0.1.0 — /home/hao/projects/agent-guard
+repo-health 0.2.0 — /home/hao/projects/agent-guard
 
 [✓ PASS] license       LICENSE
 [✓ PASS] readme        README.md
@@ -50,19 +50,19 @@ repo-health 0.1.0 — /home/hao/projects/agent-guard
 summary: 3 pass / 3 warn / 1 fail
 ```
 
-Exit code `0` means no check failed; `1` means at least one FAIL (missing LICENSE, missing README, or a secret-like filename).
+Exit code `0` means no check failed; `1` means at least one FAIL (missing LICENSE, missing README, or a secret-like filename); `2` means the supplied path is not a directory or does not exist.
 
 ### The checks
 
 | Check | Rule | Severity |
 |---|---|---|
-| `license` | `LICENSE` / `LICENCE` / `COPYING` exists | FAIL |
-| `readme` | `README.*` exists | FAIL |
-| `gitignore` | `.gitignore` exists | WARN |
-| `secrets` | filenames matching `.env`, `*.pem`, `*.key`, `id_rsa*`, `*secret*` (names only — contents are never printed) | FAIL |
+| `license` | `LICENSE` / `LICENCE` / `COPYING`, optionally with a hyphenated name, at the root or directly in `docs/` or `.github/` | FAIL |
+| `readme` | `README` or `README` with an extension at the root or directly in `docs/` or `.github/` | FAIL |
+| `gitignore` | `.gitignore` exists at the root | WARN |
+| `secrets` | `.env` and `.env.*` (except `.env.example`, `.env.sample`, `.env.template`), private SSH keys, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `.npmrc`, `.pypirc`, `*credentials*`, and non-source `*secret*` filenames (names only — contents are never printed) | FAIL |
 | `fat-files` | files over 1MB, top 5 listed (`.git` excluded) | WARN |
 | `todos` | count of `TODO`/`FIXME`/`XXX`/`HACK` in text files (null-byte sniffed); >20 is a pile-up | WARN |
-| `stdlib-only` | Python files importing anything outside `sys.stdlib_module_names` and local/relative modules | WARN |
+| `stdlib-only` | Python files importing anything outside `sys.stdlib_module_names` and local/relative modules, including modules and packages under `src/` | WARN |
 
 ## Differentiation
 
