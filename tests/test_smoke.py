@@ -90,6 +90,70 @@ class TestRepoHealth(unittest.TestCase):
         self.assertIn("deploy.pem", r.stdout)
         self.assertIn("id_rsa", r.stdout)
 
+    def test_secret_name_variants_and_exceptions(self):
+        suspicious = [".env.production", ".env.local", "id_ed25519", "id_ecdsa",
+                      "id_dsa", "store.p12", "store.pfx", ".npmrc", ".pypirc"]
+        safe = [".env.example", ".env.sample", ".env.template", "id_ed25519.pub"]
+        files = dict(HEALTHY)
+        files.update({name: "private contents\n" for name in suspicious + safe})
+        r = run_cli(make_repo(files), "--json")
+        detail = next(c["detail"] for c in json.loads(r.stdout)["checks"] if c["check"] == "secrets")
+        self.assertEqual(r.returncode, 1)
+        for name in suspicious:
+            self.assertIn(name, detail.split(": ", 1)[1].split(", "))
+        for name in safe:
+            self.assertNotIn(name, detail.split(": ", 1)[1].split(", "))
+        self.assertNotIn("private contents", r.stdout)
+
+    def test_document_locations_and_names(self):
+        files = {"vendor/LICENSE": "x", "docs/README.md": "x", "sub/.gitignore": "x"}
+        r = run_cli(make_repo(files), "--json")
+        statuses = {c["check"]: c["status"] for c in json.loads(r.stdout)["checks"]}
+        self.assertEqual(statuses["license"], "FAIL")
+        self.assertEqual(statuses["readme"], "PASS")
+        self.assertEqual(statuses["gitignore"], "WARN")
+        for license_name in ("LICENSE-MIT", "LICENSE-APACHE", "MIT-LICENSE.txt"):
+            with self.subTest(license_name=license_name):
+                r = run_cli(make_repo({".github/" + license_name: "x", "READMENOT.md": "x"}), "--json")
+                statuses = {c["check"]: c["status"] for c in json.loads(r.stdout)["checks"]}
+                self.assertEqual(statuses["license"], "PASS")
+                self.assertEqual(statuses["readme"], "FAIL")
+        r = run_cli(make_repo({"vendor/LICENSE": "x", "nested/README.md": "x"}), "--json")
+        statuses = {c["check"]: c["status"] for c in json.loads(r.stdout)["checks"]}
+        self.assertEqual(statuses["license"], "FAIL")
+        self.assertEqual(statuses["readme"], "FAIL")
+
+    def test_compound_imports(self):
+        d = make_repo(dict(HEALTHY, **{"app.py": "import os; import requests\nimport json as j, flask\n"}))
+        r = run_cli(d, "--json")
+        detail = next(c["detail"] for c in json.loads(r.stdout)["checks"] if c["check"] == "stdlib-only")
+        self.assertEqual(detail, "third-party imports: flask, requests")
+
+    def test_nested_local_modules(self):
+        d = make_repo(dict(HEALTHY, **{"app.py": "import mypkg, helper\n", "src/mypkg/__init__.py": "", "lib/helper.py": ""}))
+        r = run_cli(d, "--json")
+        status = next(c["status"] for c in json.loads(r.stdout)["checks"] if c["check"] == "stdlib-only")
+        self.assertEqual(status, "PASS")
+
+    def test_walk_skips_generated_directories(self):
+        files = dict(HEALTHY, **{"app.py": "import hiddenpkg\n"})
+        for directory in (".venv", "venv", "node_modules", "__pycache__"):
+            files[directory + "/hiddenpkg/__init__.py"] = "import requests\n"
+            files[directory + "/.env"] = "secret\n"
+        r = run_cli(make_repo(files), "--json")
+        checks = {c["check"]: c for c in json.loads(r.stdout)["checks"]}
+        self.assertEqual(checks["secrets"]["status"], "PASS")
+        self.assertEqual(checks["stdlib-only"]["detail"], "third-party imports: hiddenpkg")
+
+    def test_bad_paths_exit_2(self):
+        d = make_repo({"file": "x"})
+        for path in (os.path.join(d, "missing"), os.path.join(d, "file")):
+            with self.subTest(path=path):
+                r = run_cli(path, "--json")
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("not a directory", r.stderr)
+                self.assertEqual(r.stdout, "")
+
     def test_fat_file_flagged_warn(self):
         d = make_repo(dict(HEALTHY, **{"data.bin": b"x" * (2 * 1024 * 1024)}))
         r = run_cli(d)
