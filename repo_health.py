@@ -5,11 +5,12 @@ Run `repo-health [path]` and get a pass/warn/fail checklist for the basics
 people always forget: LICENSE, README, .gitignore, committed secrets,
 fat files, TODO pile-up, and non-stdlib Python imports.
 
-Exit code 0 if no check FAILED, 1 if any check failed.
+Exit code 0 if no check failed, 1 if any check failed, 2 for a bad path.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import fnmatch
 import json
 import os
@@ -18,11 +19,11 @@ import subprocess
 import sys
 from typing import Any
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
-LICENSE_NAMES = {"license", "licence", "copying"}
 # Name patterns that are suspicious on their own.
-SECRET_PATTERNS = (".env", "*.pem", "*.key", "id_rsa*", "*credentials*")
+SECRET_PATTERNS = ("*.pem", "*.key", "*.p12", "*.pfx", ".npmrc", ".pypirc", "*credentials*")
+SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 # "*secret*" only counts for non-source files: secrets.py / secret.py are
 # ordinary module names (stdlib even has a `secrets` module).
 SECRET_NAME_RE = re.compile(r"secret", re.IGNORECASE)
@@ -72,17 +73,13 @@ except AttributeError:  # Python < 3.10: curated fallback of common modules
     })
 FAT_BYTES = 1024 * 1024
 TODO_RE = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")
-IMPORT_RE = re.compile(
-    r"^\s*(?:from\s+([a-zA-Z_][\w.]*)|import\s+([a-zA-Z_][\w.]*(?:\s*,\s*[a-zA-Z_][\w.]*)*))"
-)
 TOP_LEVEL_STDLIB_EXEMPT = {"__future__"}
 
 
 def iter_files(root: str):
-    """Yield paths relative to root, skipping .git (walk fallback)."""
+    """Yield paths relative to root, skipping common generated directories."""
     for dirpath, dirnames, filenames in os.walk(root):
-        if ".git" in dirnames:
-            dirnames.remove(".git")
+        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
         for name in filenames:
             full = os.path.join(dirpath, name)
             yield os.path.relpath(full, root)
@@ -133,13 +130,20 @@ def list_files(root: str):
 def is_secret_name(name: str) -> bool:
     """True if the filename alone is suspicious.
 
-    `.env` / `*.pem` / `*.key` / `id_rsa*` / `*credentials*` always count.
+    Environment files, private keys, keystores and credential files count.
     `*secret*` only counts for non-source files: secrets.py / secret.py are
     ordinary module names, never proof of a committed secret.
     """
     base = os.path.basename(name)
+    lower = base.lower()
+    if lower in {".env.example", ".env.sample", ".env.template"}:
+        return False
+    if lower == ".env" or lower.startswith(".env."):
+        return True
+    if re.fullmatch(r"id_(?:rsa|ed25519|ecdsa|dsa)(?:[-_].*)?", lower):
+        return True
     for pat in SECRET_PATTERNS:
-        if fnmatch.fnmatch(base, pat):
+        if fnmatch.fnmatch(lower, pat):
             return True
     if SECRET_NAME_RE.search(base):
         return os.path.splitext(base)[1].lower() not in SOURCE_EXTS
@@ -159,50 +163,37 @@ def is_text_file(full: str, size: int) -> bool:
     return size > 0 and not looks_binary(full, size)
 
 
-def find_local_modules(root: str) -> set[str]:
-    """Top-level module names importable from the repo root (packages + .py files)."""
+def find_local_modules(names: list[str]) -> set[str]:
+    """Find Python modules and package directories in the scanned files."""
     mods: set[str] = set()
-    try:
-        for entry in os.listdir(root):
-            full = os.path.join(root, entry)
-            if entry.endswith(".py") and os.path.isfile(full):
-                mods.add(entry[:-3])
-            elif os.path.isdir(full) and os.path.isfile(
-                os.path.join(full, "__init__.py")
-            ):
-                mods.add(entry)
-    except OSError:
-        pass
+    for name in names:
+        parts = name.split(os.sep)
+        if any(part in SKIP_DIRS for part in parts[:-1]):
+            continue
+        if parts[-1].endswith(".py"):
+            stem = parts[-1][:-3]
+            if stem == "__init__" and len(parts) > 1:
+                mods.add(parts[-2])
+            elif stem != "__init__":
+                mods.add(stem)
     return mods
 
 
 def extract_imports(full: str, size: int) -> set[str]:
     """Top-level imported module names from a Python file; relative imports skipped."""
-    found: set[str] = set()
     if not is_text_file(full, size):
-        return found
+        return set()
     try:
         with open(full, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if line.lstrip().startswith("from .") or line.lstrip().startswith(
-                    "from  ."
-                ):
-                    continue
-                if re.match(r"^\s*from\s+\.", line):
-                    continue
-                m = IMPORT_RE.match(line)
-                if not m:
-                    continue
-                raw = m.group(1) or m.group(2)
-                for part in raw.split(","):
-                    part = part.strip()
-                    # drop `as` aliases
-                    part = re.split(r"\s+as\s+", part)[0].strip()
-                    top = part.split(".")[0]
-                    if top:
-                        found.add(top)
-    except OSError:
-        pass
+            tree = ast.parse(f.read(), filename=full)
+    except (OSError, SyntaxError, ValueError):
+        return set()
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.add(node.module.split(".")[0])
     return found
 
 
@@ -211,7 +202,9 @@ def check(root: str) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
     # 1. license
-    lic = [n for n in names if os.path.splitext(os.path.basename(n))[0].lower() in LICENSE_NAMES]
+    recognized = [n for n in names if os.path.dirname(n) in ("", "docs", ".github")]
+    license_re = re.compile(r"^(?:(?:license|licence|copying)(?:-\w+)?|\w+-(?:license|licence|copying))$", re.IGNORECASE)
+    lic = [n for n in recognized if license_re.fullmatch(os.path.splitext(os.path.basename(n))[0])]
     results.append(
         {
             "check": "license",
@@ -221,7 +214,7 @@ def check(root: str) -> list[dict[str, Any]]:
     )
 
     # 2. readme
-    rds = [n for n in names if os.path.basename(n).lower().startswith("readme")]
+    rds = [n for n in recognized if os.path.splitext(os.path.basename(n))[0].lower() == "readme"]
     results.append(
         {
             "check": "readme",
@@ -231,7 +224,7 @@ def check(root: str) -> list[dict[str, Any]]:
     )
 
     # 3. gitignore
-    gis = [n for n in names if os.path.basename(n) == ".gitignore"]
+    gis = [n for n in names if n == ".gitignore"]
     results.append(
         {
             "check": "gitignore",
@@ -299,7 +292,7 @@ def check(root: str) -> list[dict[str, Any]]:
 
     # 7. stdlib-only
     pyfiles = [n for n in names if n.endswith(".py")]
-    local = find_local_modules(root)
+    local = find_local_modules(names)
     third_party: set[str] = set()
     for n in pyfiles:
         for mod in extract_imports(os.path.join(root, n), _size(root, n)):
@@ -358,6 +351,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     root = os.path.abspath(args.path)
+    if not os.path.isdir(root):
+        print(f"repo-health: error: not a directory: {root}", file=sys.stderr)
+        return 2
     results = check(root)
 
     if args.json:
